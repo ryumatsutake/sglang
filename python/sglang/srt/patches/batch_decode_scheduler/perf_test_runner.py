@@ -49,6 +49,7 @@ from sglang.srt.patches.batch_decode_scheduler.perf_test_harness import (
     BenchHarness,
 )
 from sglang.srt.plugins import load_plugins
+from sglang.srt.runtime_context import publish
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import maybe_reindex_device_id, numa_utils
 from sglang.srt.utils.network import bind_port, get_free_port
@@ -664,6 +665,9 @@ def run_bench_process(
     entering the event loop.
     """
     load_plugins()
+    # Match the official scheduler worker: publish before configure_scheduler_process
+    # reads topology through runtime_context.
+    publish(server_args, role="scheduler")
     dp_rank = configure_scheduler_process(
         server_args,
         gpu_id,
@@ -695,6 +699,8 @@ def run_bench_process(
     except BaseException:
         # The parent's _wait_for_scheduler_ready keys off this dict; anything
         # other than "ready" makes it raise instead of hanging on the pipe.
+        error = traceback.format_exc()
+        print(error, file=sys.stderr, flush=True)
         pipe_writer.send({"status": "error"})
         _write_rank_payload(
             result_dir=result_dir,
@@ -702,7 +708,7 @@ def run_bench_process(
                 tp_rank=tp_rank,
                 dp_rank=dp_rank if dp_rank is not None else 0,
                 status="error",
-                error=traceback.format_exc(),
+                error=error,
             ),
         )
         raise
@@ -916,6 +922,10 @@ def launch_bench_processes(
     *, server_args: ServerArgs, port_args: PortArgs, target: Callable
 ) -> Tuple[List, Callable[[], None]]:
     """Returns (processes, wait_for_ready)."""
+    # Newer SGLang launchers read topology through runtime_context. The official
+    # Engine path publishes before calling _launch_scheduler_processes; the bench
+    # bypasses that wrapper, so publish the resolved ServerArgs explicitly.
+    publish(server_args, role="test")
     # Mirrors Engine._launch_scheduler_processes's own use_dp_controller test:
     # anything that would route through DataParallelController must not, because
     # the controller blocks in event_loop() forever and never reaps the workers.
